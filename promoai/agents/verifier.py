@@ -95,7 +95,8 @@ class VerifierAgent:
                     '"missing_aspects": ["unanswered part"]}. '
                     "Write explanation and missing_aspects in English, regardless of the "
                     "language of the request or evidence. If the request is fully answered, return an empty "
-                    "missing_aspects list."
+                    "missing_aspects list. If a requested result is reported as NaN, empty "
+                    "or not computable, the question is not answered."
                 ),
             },
             {

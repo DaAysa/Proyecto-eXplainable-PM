@@ -1,3 +1,4 @@
+import html
 import os
 from io import BytesIO
 from typing import Dict, List, Union
@@ -189,6 +190,95 @@ def export_messages_to_pdf(messages) -> bytes:
                             df = df.head(30)
                         html_content += df.to_html(index=False)
 
+            elif b_type == "code":
+                # Same label and content as the "Generated code" expander.
+                label = block.get("label", "Generated code")
+                html_content += f"<div class='text'><b>{html.escape(str(label))}</b></div>"
+                html_content += (
+                    "<pre style='font-size: 7pt; background-color: #f6f6f6; "
+                    "padding: 4px;'>" + html.escape(str(b_val)) + "</pre>"
+                )
+
+            elif b_type == "verification":
+                # Same heading and content as the verification expander.
+                verification = b_val or {}
+                answers_question = verification.get("answers_question", False)
+                status = (
+                    "Answers the question"
+                    if answers_question
+                    else "Does not fully answer the question"
+                )
+                icon = "✅" if answers_question else "⚠️"
+                html_content += f"<div class='text'><b>{icon} Response verification: {status}</b></div>"
+                html_content += (
+                    "<div class='text'>"
+                    + markdown.markdown(verification.get("explanation", ""))
+                    + "</div>"
+                )
+                missing_aspects = verification.get("missing_aspects", [])
+                if missing_aspects:
+                    html_content += "<div class='text'><b>Missing aspects:</b><ul>"
+                    for aspect in missing_aspects:
+                        html_content += f"<li>{html.escape(str(aspect))}</li>"
+                    html_content += "</ul></div>"
+
+            elif b_type == "evidence_check":
+                # Same heading and content as the evidence-check expander.
+                check = b_val or {}
+                html_content += (
+                    f"<div class='text'><b>{html.escape(_evidence_check_heading(check))}</b></div>"
+                )
+                if check.get("unavailable"):
+                    html_content += (
+                        "<div class='text'>"
+                        + markdown.markdown(check.get("explanation", ""))
+                        + "</div>"
+                    )
+                else:
+                    html_content += (
+                        "<div class='text'>"
+                        + markdown.markdown(_evidence_check_summary(check))
+                        + "</div>"
+                    )
+                    html_content += "<h4>Question coverage</h4><ul>"
+                    for part in check.get("question_parts", []):
+                        html_content += (
+                            f"<li><b>{html.escape(str(part.get('status')))}</b> — "
+                            f"{html.escape(str(part.get('question')))}"
+                        )
+                        if part.get("explanation"):
+                            html_content += f"<br/><i>{html.escape(str(part['explanation']))}</i>"
+                        if part.get("probable_cause"):
+                            html_content += (
+                                f"<br/><i>Probable cause: {html.escape(str(part['probable_cause']))}</i>"
+                            )
+                        html_content += "</li>"
+                    html_content += "</ul><h4>Claims</h4><ul>"
+                    for claim in check.get("claims", []):
+                        html_content += (
+                            f"<li><b>{html.escape(str(claim.get('status')))}</b> — "
+                            f"{html.escape(str(claim.get('text')))}"
+                        )
+                        if claim.get("explanation"):
+                            html_content += f"<br/><i>{html.escape(str(claim['explanation']))}</i>"
+                        if claim.get("location"):
+                            html_content += (
+                                "<br/><i>"
+                                + html.escape(_format_evidence_location(claim["location"]))
+                                + "</i>"
+                            )
+                        html_content += "</li>"
+                    html_content += "</ul>"
+                    if check.get("confidence_rule"):
+                        html_content += (
+                            f"<div class='text'><i>Confidence rule: {html.escape(str(check['confidence_rule']))}</i></div>"
+                        )
+                    if check.get("provenance") == "inferred_order_no_context":
+                        html_content += (
+                            "<div class='text'><i>Association inferred from save order. "
+                            "Historical context is not available.</i></div>"
+                        )
+
     html_content += "</body></html>"
 
     pdf_buffer = BytesIO()
@@ -360,6 +450,22 @@ def display_chat_message(role: str, content: Union[str, List[Dict[str, str]]]):
 
 
 def chat(llm_credentials: LLMConnection):
+    # Dev/test only: a reset that is available even after an interrupted or
+    # failed request (the regular Reset only appears after a completed one).
+    if _dev_mode_enabled() and st.sidebar.button(
+        "Reset tras error (dev)", key="pmax_dev_reset", use_container_width=True
+    ):
+        st.session_state["setup_complete"] = False
+        for key in (
+            "uploaded_log", "uploaded_log_path", "agent_state", "artifact_session_dir",
+            "messages", "pdf_bytes", "pdf_signature", "pmax_causal_enabled",
+            "pmax_response_validation_enabled", "pmax_evidence_check_enabled",
+            "pmax_selected_options",
+        ):
+            if key in st.session_state:
+                del st.session_state[key]
+        st.session_state["resettable"] = False
+        st.rerun()
     # delete old artifacts from previous sessions to save disk space
     disk_cleanup(ARTIFACTS_ROOT, ttl=3)
     if "pdf_bytes" not in st.session_state:

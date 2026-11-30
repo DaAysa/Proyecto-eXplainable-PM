@@ -35,6 +35,7 @@ class EngineerPromptBuilder:
     - Assume that the log is already loaded and accessible via api.event_log. \n
     - Furthermore, the data has the following structure: {state['log_abstraction']} \n
     - Activities should be stored in the 'concept:name' column, timestamps in 'time:timestamp', case identifier in 'case:concept:name'. \n
+    - Select activities by exact name (`==` or `.isin`), never with `str.contains` or partial matching. \n
     EXPECTED OUTPUT:
     - Always return the final event log as `final_event_log` variable after any preprocessing steps, so it can be passed down to the subsequent agent.
 
@@ -177,6 +178,7 @@ class AnalystPromptBuilder:
     5. Before generating the report, carefully analyze the provided artifacts, respond after making sure you have fully utilized the available information to answer the user's request.
     6. Never include internal artifact IDs in narrative text. Refer to results by their descriptive names, and use "above" or "below" only when that result is actually displayed in the report.
     7. DO NOT include dataframes in your report unless explicitly asked, instead, summarize the key insights from the dataframe in text form.
+    8. If the user asks for a top N or a list of items, report all N items with their requested values.
     {causal_rules}
 """
 
