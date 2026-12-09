@@ -13,6 +13,46 @@ from promoai.agents.state import ProcessState
 from promoai.general_utils.llm_connection import LLMConnection, query_llm
 
 
+_EMPTY_VALUES = {"", "nan", "none", "null", "inf", "-inf", "na", "n/a"}
+
+
+def analysis_context(state) -> dict:
+    """Read-only facts about the analysis that produced the report."""
+    tables, broken = [], []
+    for path, value in (state.get("saved_artifacts") or {}).items():
+        description = value[0] if isinstance(value, (tuple, list)) and value else str(value)
+        tables.append(str(description))
+        if not str(path).lower().endswith(".csv"):
+            continue
+        try:
+            import pandas as pd
+            df = pd.read_csv(path, dtype=str, keep_default_na=False)
+        except Exception:
+            continue
+        if df.shape[0] == 0:
+            broken.append({"description": str(description), "problem": "empty table (0 rows)"})
+            continue
+        values = df.iloc[:, 1:] if df.shape[1] > 1 else df
+        cells = [str(v).strip().lower() for v in values.to_numpy().ravel()]
+        if cells and all(c in _EMPTY_VALUES for c in cells):
+            broken.append({"description": str(description), "problem": "all values are NaN or empty"})
+    total_cases = None
+    log = state.get("event_log")
+    for col in ("case:concept:name", "case_id"):
+        try:
+            if log is not None and col in log.columns:
+                total_cases = int(log[col].nunique())
+                break
+        except Exception:
+            pass
+    return {
+        "causal_dependency_analysis_run": bool(state.get("causal_enabled", True)),
+        "result_artifacts": tables,
+        "broken_artifacts": broken,
+        "total_cases_in_log": total_cases,
+    }
+
+
 class VerifierAgent:
     """Checks whether an Analyst report answers the latest user request.
 
@@ -40,6 +80,7 @@ class VerifierAgent:
             if hasattr(state, "latest_request")
             else state["user_request"][-1],
             state["final_report"],
+            analysis_context(state),
         )
         llm_args = dict(self._credentials.args or {})
         llm_args["artifact_session_dir"] = state["artifact_session_dir"]
@@ -78,9 +119,14 @@ class VerifierAgent:
 
     @staticmethod
     def _build_messages(
-        user_request: str, report: StructuredReport | str
+        user_request: str, report: StructuredReport | str, context: dict | None = None
     ) -> list[dict[str, str]]:
         report_text = VerifierAgent._report_as_text(report)
+        context_text = (
+            "\n\nANALYSIS CONTEXT (facts recorded by the system, not part of the response):\n"
+            + json.dumps(context, ensure_ascii=False)
+            if context else ""
+        )
         return [
             {
                 "role": "system",
@@ -96,7 +142,19 @@ class VerifierAgent:
                     "Write explanation and missing_aspects in English, regardless of the "
                     "language of the request or evidence. If the request is fully answered, return an empty "
                     "missing_aspects list. If a requested result is reported as NaN, empty "
-                    "or not computable, the question is not answered."
+                    "or not computable, the question is not answered. "
+                    "A response that says no result could be inferred, established or found "
+                    "(e.g. 'no relationships could be inferred') does not answer the question, and "
+                    "neither does one that relies on a result listed in broken_artifacts. "
+                    "When the request asks which items (activities, attributes, issues, variants), "
+                    "the response must name each item explicitly; generic wording such as "
+                    "'pathways', 'other attributes' or 'several activities' leaves that part unanswered. "
+                    "Grouping items that share the same value is acceptable when every item is named "
+                    "with its value. "
+                    "If the request asks for a specific analysis or method (for example the "
+                    "execution-dependency analysis) and the analysis context says it was not run, "
+                    "or the response presents a different method's result (such as directly "
+                    "preceding activities) as that analysis, that part is not answered."
                 ),
             },
             {
@@ -104,6 +162,7 @@ class VerifierAgent:
                 "content": (
                     f"USER REQUEST:\n{user_request}\n\n"
                     f"ASSISTANT RESPONSE:\n{report_text}"
+                    f"{context_text}"
                 ),
             },
         ]

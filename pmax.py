@@ -10,6 +10,17 @@ import streamlit as st
 from constants import MAX_FILE_SIZE
 from powl import import_event_log
 
+# Dev only: touching .pmax_dev_reload makes the next run re-import promoai.agents
+# (picks up code changes without restarting Streamlit). No effect if the file does not exist.
+import sys as _sys
+_reload_flag = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pmax_dev_reload")
+if os.path.exists(_reload_flag):
+    _stamp = os.path.getmtime(_reload_flag)
+    if getattr(_sys, "_pmax_reload_stamp", None) != _stamp:
+        for _name in [m for m in list(_sys.modules) if m.startswith("promoai.agents")]:
+            del _sys.modules[_name]
+        _sys._pmax_reload_stamp = _stamp
+
 from promoai.agents.agents import init_state
 from promoai.agents.workflow import PMaxWorkflow
 from promoai.general_utils.artifact_store import (

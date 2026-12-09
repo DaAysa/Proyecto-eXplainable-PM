@@ -8,7 +8,7 @@ import pandas as pd
 
 from promoai.agents.contracts import EvidenceCheckResult, ProgressCallback
 from promoai.agents.evidence import evidence_sources
-from promoai.agents.verifier import VerifierAgent
+from promoai.agents.verifier import VerifierAgent, analysis_context, _EMPTY_VALUES
 from promoai.general_utils.llm_connection import LLMConnection, query_llm
 
 
@@ -30,12 +30,17 @@ PLAN_ATTEMPTS = 3
 
 def _without_inline_markdown(text: str) -> str:
     """Remove presentation-only markers while preserving identifiers and words."""
-    return (
+    text = (
         text.replace("`", "")
         .replace("**", "")
         .replace("__", "")
         .replace("$", "")
+        .replace("\\", "")
+        .replace("\u2013", "-").replace("\u2014", "-")
+        .replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
     )
+    text = re.sub(r"(?m)^\s*(?:[-*\u2022]|#{1,6}|>)\s+", "", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 class EvidenceCheckerAgent:
@@ -74,6 +79,7 @@ class EvidenceCheckerAgent:
                     entry["read_error"] = str(exc)
             metadata.append(entry)
         report = VerifierAgent._report_as_text(state["final_report"])
+        context = analysis_context(state)
         plan_conversation = [
             {"role": "system", "content": self._plan_prompt()},
             {
@@ -122,41 +128,55 @@ class EvidenceCheckerAgent:
                 {
                     "role": "user",
                     "content": json.dumps(
-                        {"part": part, "claims": part_claims, "evidence": evidence},
+                        {"part": part, "claims": part_claims, "evidence": evidence,
+                         "analysis_context": context},
                         ensure_ascii=False,
                     ),
                 },
             ]
-            assessment = None
-            # Each part can request four rounds of targeted CSV lookups.
-            for lookup_round in range(5):
-                assessment = self._call_messages(
+            try:
+                assessment = None
+                # Each part can request four rounds of targeted CSV lookups.
+                for lookup_round in range(5):
+                    assessment = self._call_messages(
+                        conversation,
+                        state,
+                        progress_callback,
+                        f"assess_{part['id']}",
+                        attempt=1,
+                        total_attempts=ASSESSMENT_ATTEMPTS,
+                    )
+                    if "lookups" not in assessment:
+                        break
+                    if lookup_round == 4:
+                        raise ValueError("EvidenceChecker exceeded the table lookup limit.")
+                    rows = self._lookup(assessment["lookups"], selected, tables)
+                    conversation.extend([
+                        {"role": "assistant", "content": json.dumps(assessment, ensure_ascii=False)},
+                        {"role": "user", "content": json.dumps({"lookup_results": rows}, ensure_ascii=False)},
+                    ])
+                assessment, validated_locations = self._correct_assessment(
+                    assessment,
                     conversation,
+                    part_claims,
+                    selected,
+                    tables,
                     state,
                     progress_callback,
                     f"assess_{part['id']}",
-                    attempt=1,
-                    total_attempts=ASSESSMENT_ATTEMPTS,
                 )
-                if "lookups" not in assessment:
-                    break
-                if lookup_round == 4:
-                    raise ValueError("EvidenceChecker exceeded the table lookup limit.")
-                rows = self._lookup(assessment["lookups"], selected, tables)
-                conversation.extend([
-                    {"role": "assistant", "content": json.dumps(assessment, ensure_ascii=False)},
-                    {"role": "user", "content": json.dumps({"lookup_results": rows}, ensure_ascii=False)},
-                ])
-            assessment, validated_locations = self._correct_assessment(
-                assessment,
-                conversation,
-                part_claims,
-                selected,
-                tables,
-                state,
-                progress_callback,
-                f"assess_{part['id']}",
-            )
+            except ValueError as exc:
+                assessment = {
+                    "claims": [
+                        {"id": c["id"], "status": "non_verifiable",
+                         "explanation": f"Not assessed automatically: {exc}"}
+                        for c in part_claims
+                    ],
+                    "coverage": {"status": "partial",
+                                 "explanation": f"This part could not be assessed automatically: {exc}"},
+                    "available_evidence": [],
+                }
+                validated_locations = {c["id"]: None for c in part_claims}
             assessed = {item["id"]: item for item in assessment["claims"]}
             for claim in part_claims:
                 evaluated = assessed[claim["id"]]
@@ -186,6 +206,7 @@ class EvidenceCheckerAgent:
                     if available else "The Engineer did not generate evidence containing the answer."
                 )
             parts.append(part_result)
+        claims = self._automatic_checks(claims, parts, context)
         confidence = self._confidence(claims, parts)
         provenance = "inferred_order_no_context" if any(
             snapshot.get("provenance") == "inferred_order_no_context"
@@ -244,6 +265,10 @@ Use additional lookups to find relevant missing evidence before declaring it abs
 coverage is answered, partial or unanswered and measures whether the response addresses the whole part, including requested recommendations.
 available_evidence lists exact locations containing the requested data, especially when the Analyst omitted it.
 Coverage and factual grounding are separate judgments.
+Besides the number, check that each claim's subject, unit, scope and method match the evidence it cites: cases versus events, a subgroup versus all cases, the requested time window or group versus the whole process, and directly observed succession versus inferred execution dependencies. If the value matches but describes a different subject, unit, scope or method, the claim is contradicted; explain the mismatch.
+If analysis_context says the causal or execution-dependency analysis was not run, any claim attributed to that analysis is contradicted.
+A qualitative factual claim (for example "takes longer", "is significant", "has the most influence") is unsupported when no evidence value backs it.
+coverage is answered only when every requested element is given concretely (named items and the requested values) for the requested scope; generic descriptions, unnamed "pathways" or results computed for a different scope are partial.
 Write all explanations in English, regardless of the user's or evidence's language.
 Keep JSON keys and status values exactly as specified. Preserve dataset identifiers and quoted source values.'''
 
@@ -267,10 +292,13 @@ Keep JSON keys and status values exactly as specified. Preserve dataset identifi
             part_ids.add(part["id"])
             if not isinstance(part.get("question"), str) or not part["question"].strip():
                 raise ValueError("EvidenceChecker requires a non-empty question part.")
+            if isinstance(part.get("data_types"), list):
+                part["data_types"] = [
+                    item for item in part["data_types"] if isinstance(item, str) and item in DATA_TYPES
+                ]
             if (
                 not isinstance(part.get("data_types"), list)
                 or not part["data_types"]
-                or any(not isinstance(item, str) or item not in DATA_TYPES for item in part["data_types"])
             ):
                 raise ValueError("EvidenceChecker returned an invalid data type.")
             if not isinstance(part.get("source_ids"), list) or any(
@@ -571,6 +599,12 @@ Keep JSON keys and status values exactly as specified. Preserve dataset identifi
     def _location_error(location, selected, tables):
         if not isinstance(location, dict):
             return "the location must be an object"
+        if isinstance(location.get("source_id"), (int, float)):
+            location["source_id"] = str(location["source_id"])
+        if isinstance(location.get("row"), str) and location["row"].strip().isdigit():
+            location["row"] = int(location["row"].strip())
+        if location.get("value") is not None and not isinstance(location.get("value"), str):
+            location["value"] = str(location["value"])
         source_id = location.get("source_id")
         if not isinstance(source_id, str):
             return "source_id must be a string"
@@ -610,6 +644,61 @@ Keep JSON keys and status values exactly as specified. Preserve dataset identifi
         else:
             return f"source kind '{source['kind']}' cannot be cited"
         return None
+
+    @staticmethod
+    def _automatic_checks(claims, parts, context):
+        """Rule-based checks of impossible or broken values; no LLM involved."""
+        def number(text):
+            try:
+                return float(str(text).replace(",", "").replace("%", "").strip())
+            except (TypeError, ValueError):
+                return None
+        total = context.get("total_cases_in_log")
+        for claim in claims:
+            if claim.get("kind") != "fact":
+                continue
+            text = str(claim.get("text", ""))
+            low = text.lower()
+            location = claim.get("location") or {}
+            cited = str(location.get("value", "")).strip().lower() if location else None
+            column = str(location.get("column") or "").lower() if location else ""
+            claimed = claim.get("claimed_value") or ""
+            value = number(claimed)
+            reason = None
+            if location and cited in _EMPTY_VALUES:
+                reason = "the cited value is NaN or empty, so the computation produced no valid result"
+            if reason is None:
+                p_values = [number(m) for m in re.findall(r"p[- ]?value[^0-9\-]{0,20}([-0-9.]+(?:e[-+]?\d+)?)", low)]
+                if any(k in column for k in ("p_value", "pvalue", "p-value")):
+                    p_values.append(number(location.get("value")))
+                bad = [v for v in p_values if v is not None and not 0 <= v <= 1]
+                if bad:
+                    reason = f"a p-value of {bad[0]:g} is impossible (it must be between 0 and 1)"
+            if reason is None and str(claimed).strip().endswith("%") and value is not None and value > 100:
+                reason = "a percentage above 100% is impossible"
+            if reason is None and total:
+                counts = [number(m) for m in re.findall(r"([\d][\d,.]*)\s+(?:distinct\s+|unique\s+)?cases\b", low)]
+                big = [c for c in counts if c is not None and c > total]
+                if big:
+                    reason = (f"{big[0]:,.0f} cases exceeds the {total:,} cases in the log "
+                              "(events may have been counted as cases)")
+            if reason is None and value == 0 and re.search(r"\b(fitness|precision|f1|accuracy|recall|auc)\b", low):
+                reason = "a quality metric of exactly 0 usually means the computation failed"
+            if reason:
+                claim["status"] = "contradicted"
+                claim["explanation"] = f"Automatic check: {reason}. {claim.get('explanation', '')}".strip()
+        for index, broken in enumerate(context.get("broken_artifacts") or [], start=1):
+            claims.append({
+                "id": f"auto_{index}",
+                "part_id": parts[0]["id"] if parts else "p1",
+                "text": f"Result artifact: {broken['description']}",
+                "kind": "fact",
+                "claimed_value": None,
+                "status": "contradicted",
+                "explanation": f"Automatic check: {broken['problem']}; the analysis did not produce a usable result.",
+                "location": None,
+            })
+        return claims
 
     @staticmethod
     def _confidence(claims, parts):
@@ -660,8 +749,22 @@ Keep JSON keys and status values exactly as specified. Preserve dataset identifi
                 llm_args=args,
             )
             self._notify(callback, "response_received", stage=stage, attempt=attempt)
-            candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", response.strip())
-            payload = json.loads(candidate)
+            payload = self._parse_json(response)
+            if payload is None:
+                retry = list(messages) + [
+                    {"role": "assistant", "content": str(response)[:20000]},
+                    {"role": "user", "content": "That was not valid JSON. Return the same answer again as one valid JSON object only, with no text before or after it."},
+                ]
+                response = self._response_generator(
+                    retry,
+                    api_key=self._credentials.api_key,
+                    llm_name=self._credentials.llm_name,
+                    ai_provider=self._credentials.ai_provider,
+                    llm_args=args,
+                )
+                payload = self._parse_json(response)
+            if payload is None:
+                raise json.JSONDecodeError("invalid JSON", str(response)[:200], 0)
             if not isinstance(payload, dict):
                 raise ValueError("EvidenceChecker JSON must be an object.")
         except (json.JSONDecodeError, TypeError) as exc:
@@ -672,6 +775,25 @@ Keep JSON keys and status values exactly as specified. Preserve dataset identifi
             raise
         self._notify(callback, "attempt_completed", stage=stage, attempt=attempt)
         return payload
+
+    @staticmethod
+    def _parse_json(response):
+        """Parse the model output, tolerating code fences, prose around it and trailing commas."""
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(response).strip())
+        candidates = [text]
+        start, end = text.find("{"), text.rfind("}")
+        if start >= 0 and end > start:
+            candidates.append(text[start:end + 1])
+        for candidate in list(candidates):
+            candidates.append(re.sub(r",\s*([}\]])", r"\1", candidate))
+        for candidate in candidates:
+            try:
+                payload = json.loads(candidate)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(payload, dict):
+                return payload
+        return None
 
     def _notify(self, callback, event, **details):
         if callback is not None:
