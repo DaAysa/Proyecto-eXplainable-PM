@@ -14,6 +14,17 @@ from promoai.general_utils.llm_connection import LLMConnection, query_llm
 
 
 _EMPTY_VALUES = {"", "nan", "none", "null", "inf", "-inf", "na", "n/a"}
+# Requests or claims about the execution-dependency (causal) analysis.
+DEPENDENCY_TERMS = re.compile(
+    r"execution[- ]dependenc|upstream influence|dependency analysis|causal (?:dependenc|analysis|graph)",
+    re.IGNORECASE,
+)
+# Text that openly says that analysis was not available.
+UNAVAILABLE_TERMS = re.compile(
+    r"(?:not|never) (?:been )?(?:available|enabled|run|performed|executed|computed)|"
+    r"unavailable|disabled|could not be (?:run|performed|computed)",
+    re.IGNORECASE,
+)
 
 
 def analysis_context(state) -> dict:
@@ -114,7 +125,37 @@ class VerifierAgent:
 
         self._notify(progress_callback, "response_received", attempt=1)
         result = self._parse_response(response)
+        result = self._dependency_rule(
+            state.latest_request if hasattr(state, "latest_request") else state["user_request"][-1],
+            self._report_as_text(state["final_report"]),
+            analysis_context(state),
+            result,
+        )
         self._notify(progress_callback, "attempt_completed", attempt=1)
+        return result
+
+    @staticmethod
+    def _dependency_rule(request, report_text, context, result):
+        """Rule-based: a requested dependency analysis that was not run cannot be
+        reported as if it had been run."""
+        if (
+            result.answers_question
+            and not context.get("causal_dependency_analysis_run", True)
+            and DEPENDENCY_TERMS.search(str(request))
+            and DEPENDENCY_TERMS.search(report_text)
+            and not UNAVAILABLE_TERMS.search(report_text)
+        ):
+            return VerificationResult(
+                answers_question=False,
+                explanation=(
+                    "Automatic check: the request asks for the execution-dependency analysis, "
+                    "which was not run, and the response presents results as if it had been. "
+                    + result.explanation
+                ),
+                missing_aspects=result.missing_aspects + (
+                    "Results of the execution-dependency analysis (it was not run)",
+                ),
+            )
         return result
 
     @staticmethod

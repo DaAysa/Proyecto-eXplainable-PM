@@ -8,7 +8,7 @@ import pandas as pd
 
 from promoai.agents.contracts import EvidenceCheckResult, ProgressCallback
 from promoai.agents.evidence import evidence_sources
-from promoai.agents.verifier import VerifierAgent, analysis_context, _EMPTY_VALUES
+from promoai.agents.verifier import VerifierAgent, analysis_context, _EMPTY_VALUES, DEPENDENCY_TERMS, UNAVAILABLE_TERMS
 from promoai.general_utils.llm_connection import LLMConnection, query_llm
 
 
@@ -22,7 +22,9 @@ CONFIDENCE_RULE = (
     "classified as supported by the LLM with structurally valid citations. "
     "Medium when no part is unanswered, there are no contradictions, and at least half "
     "of the factual claims are supported, or only recommendations were requested. "
-    "Low otherwise. Opinions and recommendations are excluded from the denominator."
+    "Low otherwise. Opinions and recommendations are excluded from the denominator. "
+    "High is lowered to Medium when the response verifier found that the response does "
+    "not fully answer the question."
 )
 ASSESSMENT_ATTEMPTS = 3
 PLAN_ATTEMPTS = 3
@@ -208,6 +210,10 @@ class EvidenceCheckerAgent:
             parts.append(part_result)
         claims = self._automatic_checks(claims, parts, context)
         confidence = self._confidence(claims, parts)
+        verification = state.get("response_verification")
+        if (confidence == "high" and isinstance(verification, dict)
+                and verification.get("answers_question") is False):
+            confidence = "medium"
         provenance = "inferred_order_no_context" if any(
             snapshot.get("provenance") == "inferred_order_no_context"
             for snapshot in state.get("analyst_evidence", [])
@@ -450,7 +456,12 @@ Keep JSON keys and status values exactly as specified. Preserve dataset identifi
                 return assessment, locations
             except ValueError as exc:
                 if attempt == ASSESSMENT_ATTEMPTS:
-                    raise
+                    # Structural errors still fail the part; citation errors only
+                    # downgrade the affected claims.
+                    self._validate_assessment(assessment, claims)
+                    return assessment, self._validate_claim_locations(
+                        assessment, selected, tables, lenient=True
+                    )
                 self._notify(
                     callback,
                     "attempt_retry",
@@ -493,10 +504,25 @@ Keep JSON keys and status values exactly as specified. Preserve dataset identifi
         raise AssertionError("unreachable")
 
     @classmethod
-    def _validate_claim_locations(cls, assessment, selected, tables):
+    def _validate_claim_locations(cls, assessment, selected, tables, lenient=False):
+        """lenient=True (last attempt): downgrade only the claims whose citation is
+        missing or invalid instead of discarding the whole part."""
         locations = {}
         for item in assessment["claims"]:
             location = item.get("location")
+            if lenient:
+                if location is not None and cls._location_error(location, selected, tables) is not None:
+                    location = None
+                if location is not None:
+                    location = cls._validate_location(location, selected, tables)
+                if item["status"] in {"supported", "contradicted"} and location is None:
+                    item["explanation"] = (
+                        f"Downgraded: the checker marked this claim {item['status']} without a valid "
+                        f"citation. {item['explanation']}"
+                    )
+                    item["status"] = "non_verifiable"
+                locations[item["id"]] = location
+                continue
             if location is not None:
                 error = cls._location_error(location, selected, tables)
                 if error is not None:
@@ -682,6 +708,10 @@ Keep JSON keys and status values exactly as specified. Preserve dataset identifi
                 if big:
                     reason = (f"{big[0]:,.0f} cases exceeds the {total:,} cases in the log "
                               "(events may have been counted as cases)")
+            if (reason is None and not context.get("causal_dependency_analysis_run", True)
+                    and DEPENDENCY_TERMS.search(text) and not UNAVAILABLE_TERMS.search(text)):
+                reason = ("the execution-dependency analysis was not run, so this result cannot "
+                          "come from it")
             if reason is None and value == 0 and re.search(r"\b(fitness|precision|f1|accuracy|recall|auc)\b", low):
                 reason = "a quality metric of exactly 0 usually means the computation failed"
             if reason:
