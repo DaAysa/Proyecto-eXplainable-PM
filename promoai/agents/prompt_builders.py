@@ -26,6 +26,8 @@ class EngineerPromptBuilder:
         system_message = f"""
     You are a Process Mining Data Engineer.
 
+    Write artifact descriptions, chart labels and explanations in English, regardless of the request or evidence language. Preserve dataset identifiers and original data values.
+
     Your task is to preprocess the event log data according to the user's request, using the provided API methods and any necessary data manipulation with pandas or numpy.
     {api_summary} \n
 
@@ -33,6 +35,7 @@ class EngineerPromptBuilder:
     - Assume that the log is already loaded and accessible via api.event_log. \n
     - Furthermore, the data has the following structure: {state['log_abstraction']} \n
     - Activities should be stored in the 'concept:name' column, timestamps in 'time:timestamp', case identifier in 'case:concept:name'. \n
+    - Select activities by exact name (`==` or `.isin`), never with `str.contains` or partial matching. \n
     EXPECTED OUTPUT:
     - Always return the final event log as `final_event_log` variable after any preprocessing steps, so it can be passed down to the subsequent agent.
 
@@ -90,6 +93,7 @@ class AnalystPromptBuilder:
     Please use this information to generate a report, making sure to reference artifacts that are relevant to the current user request and to support your analysis with the provided visualizations and data summaries.
 
     REMEMBER:
+    - Write all report text in English, regardless of the request, evidence or previous response language. Preserve dataset identifiers and quoted source values.
     - YOUR GOAL is to answer the User Request: "{last_request}" by presenting and interpreting the provided artifacts. \n
     - Recall the output format: \n
     ```python
@@ -136,6 +140,8 @@ class AnalystPromptBuilder:
         return f"""
     You are a process analyst.
 
+    Write all report text in English, regardless of the request or evidence language. Preserve dataset identifiers and quoted source values.
+
     CRITICAL INSTRUCTION:
     The Process Engineer has already executed the analysis. Your SOLE TASK is to compile the final report using the artifacts provided below.
     - DO NOT ask the user if they want to generate a visualization; it has ALREADY been generated.
@@ -172,6 +178,7 @@ class AnalystPromptBuilder:
     5. Before generating the report, carefully analyze the provided artifacts, respond after making sure you have fully utilized the available information to answer the user's request.
     6. Never include internal artifact IDs in narrative text. Refer to results by their descriptive names, and use "above" or "below" only when that result is actually displayed in the report.
     7. DO NOT include dataframes in your report unless explicitly asked, instead, summarize the key insights from the dataframe in text form.
+    8. If the user asks for a top N or a list of items, report all N items with their requested values.
     {causal_rules}
 """
 
