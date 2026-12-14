@@ -192,10 +192,6 @@ class VerifierAgent:
                     "'pathways', 'other attributes' or 'several activities' leaves that part unanswered. "
                     "Grouping items that share the same value is acceptable when every item is named "
                     "with its value. "
-                    "If the request asks for a specific analysis or method (for example the "
-                    "execution-dependency analysis) and the analysis context says it was not run, "
-                    "or the response presents a different method's result (such as directly "
-                    "preceding activities) as that analysis, that part is not answered."
                 ),
             },
             {
