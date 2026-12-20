@@ -57,7 +57,6 @@ def analysis_context(state) -> dict:
         except Exception:
             pass
     return {
-        "causal_dependency_analysis_run": bool(state.get("causal_enabled", True)),
         "result_artifacts": tables,
         "broken_artifacts": broken,
         "total_cases_in_log": total_cases,
