@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
+import time
 from pathlib import Path
 
 from typing import Any, Callable, List, Optional, Tuple, TypeVar
@@ -22,10 +24,13 @@ from promoai.general_utils.artifact_store import (
 from promoai.prompting.prompt_engineering import ERROR_MESSAGE_FOR_MODEL_GENERATION
 
 T = TypeVar("T")
+LLM_REQUEST_ATTEMPTS = 4
+LLM_RETRY_INITIAL_DELAY = 2.0
 INTERNAL_LLM_ARG_KEYS = {
     "artifact_session_dir",
     "progress_callback",
     "agent_name",
+    "temperature_override",
 }
 
 # ----------------------------------------------------------------------------
@@ -513,7 +518,51 @@ def query_llm(
     ai_provider: str,
     llm_args: Optional[dict] = None,
 ) -> str:
+    """Retry transient service failures without changing the conversation/model.
+
+    These attempts are separate from the agents' generated-code corrections.
+    Keep every network attempt in the same artifact session.
+    """
+    effective_args = dict(llm_args or {})
+    effective_args["artifact_session_dir"] = _resolve_trace_session_dir(llm_args)
+    for attempt in range(1, LLM_REQUEST_ATTEMPTS + 1):
+        try:
+            return _query_llm_once(
+                conversation, api_key, llm_name, ai_provider, effective_args
+            )
+        except BaseLLMError as exc:
+            if not exc.retryable or attempt == LLM_REQUEST_ATTEMPTS:
+                raise
+            delay = LLM_RETRY_INITIAL_DELAY * (2 ** (attempt - 1)) + random.uniform(0, 1)
+            _report_llm_progress(
+                effective_args,
+                "request_retry",
+                attempt=attempt + 1,
+                total_attempts=LLM_REQUEST_ATTEMPTS,
+                wait_seconds=delay,
+                provider=ai_provider,
+                model=llm_name,
+            )
+            logger.warning(
+                "%s / %s temporarily unavailable; retrying request (%s/%s) in %.1fs",
+                ai_provider, llm_name, attempt + 1, LLM_REQUEST_ATTEMPTS, delay,
+            )
+            time.sleep(delay)
+
+
+def _query_llm_once(
+    conversation: List[dict[str, str]],
+    api_key: str,
+    llm_name: str,
+    ai_provider: str,
+    llm_args: Optional[dict] = None,
+) -> str:
     trace_session_dir = _resolve_trace_session_dir(llm_args)
+    temperature_args = {}
+    # Native SDKs historically ignore provider args. Explicit overrides let
+    # individual callers set sampling without changing existing agents.
+    if llm_args and "temperature_override" in llm_args:
+        temperature_args["temperature"] = llm_args["temperature_override"]
     if ai_provider == AIProviders.GOOGLE.value:
         return generate_response_with_history_google(
             conversation,
@@ -521,6 +570,7 @@ def query_llm(
             llm_name,
             trace_session_dir=trace_session_dir,
             provider_name=ai_provider,
+            **temperature_args,
         )
     elif ai_provider == AIProviders.ANTHROPIC.value:
         return generate_response_with_history_anthropic(
@@ -529,6 +579,7 @@ def query_llm(
             llm_name,
             trace_session_dir=trace_session_dir,
             provider_name=ai_provider,
+            **temperature_args,
         )
     elif ai_provider == AIProviders.COHERE.value:
         return generate_response_with_history_cohere(
@@ -537,6 +588,7 @@ def query_llm(
             llm_name,
             trace_session_dir=trace_session_dir,
             provider_name=ai_provider,
+            **temperature_args,
         )
     else:
         use_responses_api_openai = False
@@ -559,7 +611,7 @@ def query_llm(
             raise UnsupportedProviderError(
                 _user_message("unsupported"), retryable=False
             )
-        llm_args_to_pass = llm_args.copy()
+        llm_args_to_pass = dict(llm_args or {})
         llm_args_to_pass.pop("END_POINT", None)
 
         return generate_response_with_history(
@@ -589,7 +641,7 @@ def generate_result_with_error_handling(
     trace_session_dir = internal_args.get(
         "artifact_session_dir"
     ) or create_analysis_session("llm")
-    effective_llm_args = dict(provider_args)
+    effective_llm_args = {**provider_args, **internal_args}
     effective_llm_args["artifact_session_dir"] = trace_session_dir
     error_history = []
     total_iterations = max_iterations + additional_iterations
@@ -804,6 +856,7 @@ def generate_response_with_history_google(
     *,
     trace_session_dir: Optional[str] = None,
     provider_name: str = AIProviders.GOOGLE.value,
+    temperature: Optional[float] = None,
 ) -> str:
     request_payload: Optional[dict[str, Any]] = None
     request_path: Optional[str] = None
@@ -812,17 +865,25 @@ def generate_response_with_history_google(
         if not api_key:
             raise Exception("api key not provided")
 
-        client = genai.Client(api_key=api_key)
+        # Retries are handled by query_llm so their limit and progress are visible.
+        client = genai.Client(
+            api_key=api_key,
+            http_options=genai.types.HttpOptions(
+                retry_options=genai.types.HttpRetryOptions(attempts=1)
+            ),
+        )
         system_instruction, contents = _to_gemini_contents_and_system(
             conversation_history
         )
+        config_args = {} if temperature is None else {"temperature": temperature}
         config = genai.types.GenerateContentConfig(
             system_instruction=system_instruction,
+            **config_args,
         )
         request_payload = {
             "model": google_model,
             "contents": contents,
-            "config": {"system_instruction": system_instruction},
+            "config": {"system_instruction": system_instruction, **config_args},
         }
         request_path = _persist_llm_request_trace(
             trace_session_dir or create_analysis_session("llm"),
@@ -835,7 +896,7 @@ def generate_response_with_history_google(
             client.models.generate_content(
                 model=google_model, contents=contents, config=config
             )
-            if system_instruction
+            if system_instruction or temperature is not None
             else client.models.generate_content(model=google_model, contents=contents)
         )
         response_payload = _to_jsonable(response)
@@ -892,7 +953,28 @@ def generate_response_with_history_google(
                 response_payload={"request": request_payload},
                 error=str(e),
             )
+        if isinstance(e, BaseLLMError):
+            raise
         text = str(e)
+        status = getattr(e, "code", None)
+        # Prefer SDK status codes: a 503 message can also mention "model not
+        # available", which must not be mistaken for an invalid model name.
+        if status in (500, 502, 503, 504):
+            raise ServiceUnavailableError(
+                _user_message("unavailable"), retryable=True, details=_redact(text)
+            ) from e
+        if status in (401, 403):
+            raise AuthError(_user_message("auth"), retryable=False, details=_redact(text)) from e
+        if status in (400, 404, 422):
+            raise BadRequestError(
+                _user_message("bad_request"), retryable=False, details=_redact(text)
+            ) from e
+        if status == 429:
+            raise RateLimitError(
+                _user_message("rate_limit"), retryable=True, details=_redact(text)
+            ) from e
+        if status == 408:
+            raise TimeoutError(_user_message("timeout"), retryable=True, details=_redact(text)) from e
         lower = text.lower()
         if "api key" in lower or "permission" in lower or "unauthorized" in lower:
             raise AuthError(_user_message("auth"), retryable=False, details=text)
@@ -925,6 +1007,7 @@ def generate_response_with_history_anthropic(
     *,
     trace_session_dir: Optional[str] = None,
     provider_name: str = AIProviders.ANTHROPIC.value,
+    temperature: Optional[float] = None,
 ) -> str:
     try:
         import anthropic
@@ -940,6 +1023,8 @@ def generate_response_with_history_anthropic(
             "max_tokens": 8192,
             "messages": conversation,
         }
+        if temperature is not None:
+            request_payload["temperature"] = temperature
         request_path = _persist_llm_request_trace(
             trace_session_dir or create_analysis_session("llm"),
             provider_name,
@@ -947,11 +1032,7 @@ def generate_response_with_history_anthropic(
             request_payload,
             conversation_history=conversation,
         )
-        message = client.messages.create(
-            model=llm_name,
-            max_tokens=8192,
-            messages=conversation,
-        )
+        message = client.messages.create(**request_payload)
         response_text = message.content[0].text  # type: ignore[index]
         _persist_llm_response_trace(
             trace_session_dir or create_analysis_session("llm"),
@@ -1025,11 +1106,14 @@ def generate_response_with_history_cohere(
     *,
     trace_session_dir: Optional[str] = None,
     provider_name: str = AIProviders.COHERE.value,
+    temperature: Optional[float] = None,
 ) -> str:
     request_payload = {
         "model": llm_name,
         "messages": conversation,
     }
+    if temperature is not None:
+        request_payload["temperature"] = temperature
     request_path = _persist_llm_request_trace(
         trace_session_dir or create_analysis_session("llm"),
         provider_name,
@@ -1039,7 +1123,7 @@ def generate_response_with_history_cohere(
     )
     try:
         client = cohere.ClientV2(api_key)
-        response = client.chat(model=llm_name, messages=conversation)
+        response = client.chat(**request_payload)
     except Exception as e:
         _persist_llm_response_trace(
             trace_session_dir or create_analysis_session("llm"),

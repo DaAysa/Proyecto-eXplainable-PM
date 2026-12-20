@@ -83,8 +83,15 @@ def sidebar_info():
     if "resettable" not in st.session_state:
         st.session_state["resettable"] = False
 
+    dev_mode = bool(os.environ.get("PMAX_DEV_LOG_PATH", "").strip()) or os.path.isfile(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pmax_dev_log_path.txt")
+    )
+    show_reset = st.session_state["resettable"] or (
+        dev_mode and len(st.session_state.get("messages", [])) > 1
+    )
+
     with st.sidebar:
-        if st.session_state["resettable"]:
+        if show_reset:
             st.markdown(
                 "<div class='sidebar-header'>Session</div>", unsafe_allow_html=True
             )
@@ -109,6 +116,10 @@ def sidebar_info():
                     del st.session_state["pmax_causal_enabled"]
                 if "pmax_response_validation_enabled" in st.session_state:
                     del st.session_state["pmax_response_validation_enabled"]
+                if "pmax_evidence_check_enabled" in st.session_state:
+                    del st.session_state["pmax_evidence_check_enabled"]
+                if "pmax_selected_options" in st.session_state:
+                    del st.session_state["pmax_selected_options"]
                 st.session_state["resettable"] = False
                 st.rerun()
 

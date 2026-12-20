@@ -1,3 +1,4 @@
+import html
 import os
 from io import BytesIO
 from typing import Dict, List, Union
@@ -8,6 +9,17 @@ import pm4py
 import streamlit as st
 from constants import MAX_FILE_SIZE
 from powl import import_event_log
+
+# Dev only: touching .pmax_dev_reload makes the next run re-import promoai.agents
+# (picks up code changes without restarting Streamlit). No effect if the file does not exist.
+import sys as _sys
+_reload_flag = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pmax_dev_reload")
+if os.path.exists(_reload_flag):
+    _stamp = os.path.getmtime(_reload_flag)
+    if getattr(_sys, "_pmax_reload_stamp", None) != _stamp:
+        for _name in [m for m in list(_sys.modules) if m.startswith("promoai.agents")]:
+            del _sys.modules[_name]
+        _sys._pmax_reload_stamp = _stamp
 
 from promoai.agents.agents import init_state
 from promoai.agents.workflow import PMaxWorkflow
@@ -30,6 +42,40 @@ def get_active_artifact_session_dir() -> str | None:
     if agent_state and agent_state.get("artifact_session_dir"):
         return agent_state["artifact_session_dir"]
     return st.session_state.get("artifact_session_dir")
+
+
+def _dev_mode_enabled() -> bool:
+    """True when the local-path test mode is on (env var or .pmax_dev_log_path.txt)."""
+    if os.environ.get("PMAX_DEV_LOG_PATH", "").strip():
+        return True
+    return os.path.isfile(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pmax_dev_log_path.txt")
+    )
+
+
+class LocalEventLogFile:
+    """Dev/test helper: mimics Streamlit's UploadedFile for a log read from disk.
+
+    Only used when the PMAX_DEV_LOG_PATH environment variable is set.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self.name = os.path.basename(path)
+        with open(path, "rb") as f:
+            self._bytes = f.read()
+        self.size = len(self._bytes)
+
+    def read(self) -> bytes:
+        return self._bytes
+
+
+def _selected_option(name: str, widget_key: str) -> bool:
+    """Value chosen in the setup form (kept after the form disappears)."""
+    selected = st.session_state.get("pmax_selected_options") or {}
+    if name in selected:
+        return bool(selected[name])
+    return bool(st.session_state.get(widget_key, True))
 
 
 def persist_uploaded_event_log(uploaded_file) -> tuple[str, str, pd.DataFrame]:
@@ -155,6 +201,95 @@ def export_messages_to_pdf(messages) -> bytes:
                             df = df.head(30)
                         html_content += df.to_html(index=False)
 
+            elif b_type == "code":
+                # Same label and content as the "Generated code" expander.
+                label = block.get("label", "Generated code")
+                html_content += f"<div class='text'><b>{html.escape(str(label))}</b></div>"
+                html_content += (
+                    "<pre style='font-size: 7pt; background-color: #f6f6f6; "
+                    "padding: 4px;'>" + html.escape(str(b_val)) + "</pre>"
+                )
+
+            elif b_type == "verification":
+                # Same heading and content as the verification expander.
+                verification = b_val or {}
+                answers_question = verification.get("answers_question", False)
+                status = (
+                    "Answers the question"
+                    if answers_question
+                    else "Does not fully answer the question"
+                )
+                icon = "✅" if answers_question else "⚠️"
+                html_content += f"<div class='text'><b>{icon} Response verification: {status}</b></div>"
+                html_content += (
+                    "<div class='text'>"
+                    + markdown.markdown(verification.get("explanation", ""))
+                    + "</div>"
+                )
+                missing_aspects = verification.get("missing_aspects", [])
+                if missing_aspects:
+                    html_content += "<div class='text'><b>Missing aspects:</b><ul>"
+                    for aspect in missing_aspects:
+                        html_content += f"<li>{html.escape(str(aspect))}</li>"
+                    html_content += "</ul></div>"
+
+            elif b_type == "evidence_check":
+                # Same heading and content as the evidence-check expander.
+                check = b_val or {}
+                html_content += (
+                    f"<div class='text'><b>{html.escape(_evidence_check_heading(check))}</b></div>"
+                )
+                if check.get("unavailable"):
+                    html_content += (
+                        "<div class='text'>"
+                        + markdown.markdown(check.get("explanation", ""))
+                        + "</div>"
+                    )
+                else:
+                    html_content += (
+                        "<div class='text'>"
+                        + markdown.markdown(_evidence_check_summary(check))
+                        + "</div>"
+                    )
+                    html_content += "<h4>Question coverage</h4><ul>"
+                    for part in check.get("question_parts", []):
+                        html_content += (
+                            f"<li><b>{html.escape(str(part.get('status')))}</b> — "
+                            f"{html.escape(str(part.get('question')))}"
+                        )
+                        if part.get("explanation"):
+                            html_content += f"<br/><i>{html.escape(str(part['explanation']))}</i>"
+                        if part.get("probable_cause"):
+                            html_content += (
+                                f"<br/><i>Probable cause: {html.escape(str(part['probable_cause']))}</i>"
+                            )
+                        html_content += "</li>"
+                    html_content += "</ul><h4>Claims</h4><ul>"
+                    for claim in check.get("claims", []):
+                        html_content += (
+                            f"<li><b>{html.escape(str(claim.get('status')))}</b> — "
+                            f"{html.escape(str(claim.get('text')))}"
+                        )
+                        if claim.get("explanation"):
+                            html_content += f"<br/><i>{html.escape(str(claim['explanation']))}</i>"
+                        if claim.get("location"):
+                            html_content += (
+                                "<br/><i>"
+                                + html.escape(_format_evidence_location(claim["location"]))
+                                + "</i>"
+                            )
+                        html_content += "</li>"
+                    html_content += "</ul>"
+                    if check.get("confidence_rule"):
+                        html_content += (
+                            f"<div class='text'><i>Confidence rule: {html.escape(str(check['confidence_rule']))}</i></div>"
+                        )
+                    if check.get("provenance") == "inferred_order_no_context":
+                        html_content += (
+                            "<div class='text'><i>Association inferred from save order. "
+                            "Historical context is not available.</i></div>"
+                        )
+
     html_content += "</body></html>"
 
     pdf_buffer = BytesIO()
@@ -162,6 +297,58 @@ def export_messages_to_pdf(messages) -> bytes:
     pisa_status = pisa.CreatePDF(html_content, dest=pdf_buffer)
 
     return None if pisa_status.err else pdf_buffer.getvalue()
+
+
+def _evidence_check_heading(check: dict) -> str:
+    """Build the compact, confidence-led heading used by evidence checks."""
+    confidence = str(check.get("confidence") or "not available").strip().lower()
+    presentations = {
+        "high": ("🟢", "High confidence"),
+        "medium": ("🟡", "Medium confidence"),
+        "low": ("🔴", "Low confidence"),
+        "not available": ("⚪", "Confidence not available"),
+    }
+    icon, label = presentations.get(
+        confidence, ("⚪", f"{confidence.capitalize()} confidence")
+    )
+    return f"{icon} Evidence check: {label}"
+
+
+def _evidence_check_summary(check: dict) -> str:
+    """Summarize existing checker results without reassessing their statuses."""
+    parts = check.get("question_parts", [])
+    factual_claims = [
+        claim for claim in check.get("claims", []) if claim.get("kind") == "fact"
+    ]
+    if not parts and not factual_claims:
+        return "The response was checked against the available evidence."
+
+    fragments = []
+    if factual_claims:
+        supported = sum(
+            claim.get("status") == "supported" for claim in factual_claims
+        )
+        fragments.append(
+            f"{supported} of {len(factual_claims)} factual claims are supported"
+        )
+    if parts:
+        answered = sum(part.get("status") == "answered" for part in parts)
+        fragments.append(f"{answered} of {len(parts)} question parts are answered")
+    return "Evidence summary: " + ", and ".join(fragments) + "."
+
+
+def _format_evidence_location(location: dict) -> str:
+    """Render a validated evidence reference as a readable inline citation."""
+    source = location.get("artifact_id") or location.get("source_id")
+    if isinstance(source, str):
+        source = source.rsplit("/", 1)[-1]
+
+    details = [str(source)] if source else []
+    for key in ("row", "column", "value"):
+        value = location.get(key)
+        if value is not None:
+            details.append(f"{key} {value}")
+    return "Evidence: " + ", ".join(details)
 
 
 def display_chat_message(role: str, content: Union[str, List[Dict[str, str]]]):
@@ -227,11 +414,69 @@ def display_chat_message(role: str, content: Union[str, List[Dict[str, str]]]):
                             st.markdown("**Missing aspects:**")
                             for aspect in missing_aspects:
                                 st.markdown(f"- {aspect}")
+                elif b_type == "evidence_check":
+                    check = b_val or {}
+                    with st.expander(
+                        _evidence_check_heading(check),
+                        expanded=False,
+                    ):
+                        if check.get("unavailable"):
+                            st.markdown(check.get("explanation", ""))
+                        else:
+                            st.markdown(_evidence_check_summary(check))
+
+                            st.markdown("#### Question coverage")
+                            for part in check.get("question_parts", []):
+                                st.markdown(
+                                    f"- **{part['status']}** — {part['question']}"
+                                )
+                                if part.get("explanation"):
+                                    st.caption(part["explanation"])
+                                if part.get("probable_cause"):
+                                    st.caption(
+                                        f"Probable cause: {part['probable_cause']}"
+                                    )
+
+                            st.markdown("#### Claims")
+                            for claim in check.get("claims", []):
+                                st.markdown(f"- **{claim['status']}** — {claim['text']}")
+                                if claim.get("explanation"):
+                                    st.caption(claim["explanation"])
+                                if claim.get("location"):
+                                    st.caption(
+                                        _format_evidence_location(claim["location"])
+                                    )
+
+                            if check.get("confidence_rule"):
+                                st.caption(
+                                    f"Confidence rule: {check['confidence_rule']}"
+                                )
+                            if check.get("provenance") == "inferred_order_no_context":
+                                st.caption(
+                                    "Association inferred from save order. Historical context "
+                                    "is not available."
+                                )
         else:
             st.markdown(content)
 
 
 def chat(llm_credentials: LLMConnection):
+    # Dev/test only: a reset that is available even after an interrupted or
+    # failed request (the regular Reset only appears after a completed one).
+    if _dev_mode_enabled() and st.sidebar.button(
+        "Reset tras error (dev)", key="pmax_dev_reset", use_container_width=True
+    ):
+        st.session_state["setup_complete"] = False
+        for key in (
+            "uploaded_log", "uploaded_log_path", "agent_state", "artifact_session_dir",
+            "messages", "pdf_bytes", "pdf_signature", "pmax_causal_enabled",
+            "pmax_response_validation_enabled", "pmax_evidence_check_enabled",
+            "pmax_selected_options",
+        ):
+            if key in st.session_state:
+                del st.session_state[key]
+        st.session_state["resettable"] = False
+        st.rerun()
     # delete old artifacts from previous sessions to save disk space
     disk_cleanup(ARTIFACTS_ROOT, ttl=3)
     if "pdf_bytes" not in st.session_state:
@@ -273,11 +518,14 @@ def chat(llm_credentials: LLMConnection):
                 event_log=st.session_state["uploaded_log"],
                 artifact_session_dir=artifact_session_dir,
                 source_log_path=st.session_state.get("uploaded_log_path"),
-                causal_enabled=st.session_state.get(
-                    "pmax_causal_enabled", True
+                causal_enabled=_selected_option(
+                    "causal", "pmax_causal_enabled"
                 ),
-                response_validation_enabled=st.session_state.get(
-                    "pmax_response_validation_enabled", True
+                response_validation_enabled=_selected_option(
+                    "response_validation", "pmax_response_validation_enabled"
+                ),
+                evidence_check_enabled=_selected_option(
+                    "evidence_check", "pmax_evidence_check_enabled"
                 ),
             )
         else:
@@ -287,6 +535,8 @@ def chat(llm_credentials: LLMConnection):
             else:
                 st.session_state.agent_state["user_request"].append(prompt)
         assistant_placeholder = st.empty()
+        st.session_state.agent_state["response_verification"] = None
+        st.session_state.agent_state["evidence_check"] = None
         workflow = PMaxWorkflow(llm_credentials)
 
         with st.status("Processing your request...", expanded=True) as progress:
@@ -303,6 +553,12 @@ def chat(llm_credentials: LLMConnection):
                 elif event["event"] == "attempt_retry":
                     progress.write(
                         f"🔁 **{agent}:** request {attempt} could not be used; asking the LLM to correct it."
+                    )
+                elif event["event"] == "request_retry":
+                    progress.write(
+                        f"⏳ **{agent} → LLM:** temporary service error; retrying the same "
+                        f"request in {event['wait_seconds']:.1f}s "
+                        f"(service attempt {attempt}/{event['total_attempts']})."
                     )
                 elif event["event"] == "attempt_completed":
                     progress.write(f"✅ **{agent}:** request {attempt} completed successfully.")
@@ -374,6 +630,16 @@ def chat(llm_credentials: LLMConnection):
                     progress.write(
                         "⚠️ **Verifier:** verification was unavailable; the analyst report was preserved."
                     )
+            if st.session_state.agent_state.get("evidence_check_enabled", False):
+                progress.write("**EvidenceChecker** checking the evidence supporting the response.")
+                try:
+                    workflow.run_evidence_checker(
+                        st.session_state.agent_state,
+                        progress_callback=show_llm_progress,
+                    )
+                    progress.write("**EvidenceChecker** review completed.")
+                except Exception as e:
+                    progress.write(f"**EvidenceChecker** unavailable. {e}")
             progress.update(label="Request completed", state="complete", expanded=True)
 
         report = st.session_state.agent_state["final_report"]
@@ -414,6 +680,10 @@ def chat(llm_credentials: LLMConnection):
             )
 
         # Replace the same live bubble with the final content
+        evidence_check = st.session_state.agent_state.get("evidence_check")
+        if evidence_check:
+            assistant_content.append({"type": "evidence_check", "content": evidence_check})
+
         with assistant_placeholder.container():
             display_chat_message("assistant", assistant_content)
 
@@ -421,6 +691,14 @@ def chat(llm_credentials: LLMConnection):
         st.session_state.messages.append(
             {"role": "assistant", "content": assistant_content}
         )
+        # Dev/test only: save PMAx's own PDF export of the chat into the session.
+        if _dev_mode_enabled():
+            try:
+                pdf_bytes = export_messages_to_pdf(st.session_state.messages)
+                if pdf_bytes:
+                    persist_pdf_report(pdf_bytes)
+            except Exception as e:
+                print(f"[pmax dev] PDF export failed: {e}")
         resettable = "messages" in st.session_state and len(
             st.session_state["messages"]
         )
@@ -448,6 +726,8 @@ def run_page():
         st.session_state["pmax_causal_enabled"] = True
     if "pmax_response_validation_enabled" not in st.session_state:
         st.session_state["pmax_response_validation_enabled"] = True
+    if "pmax_evidence_check_enabled" not in st.session_state:
+        st.session_state["pmax_evidence_check_enabled"] = True
 
     artifact_session_dir = get_active_artifact_session_dir()
     if artifact_session_dir and ENABLE_PATH_EXPOSURE:
@@ -466,6 +746,20 @@ def run_page():
                 type=["xes", "gz", "csv"],
                 max_upload_size=MAX_FILE_SIZE,
             )
+            dev_log_default = os.environ.get("PMAX_DEV_LOG_PATH", "").strip()
+            dev_log_file = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), ".pmax_dev_log_path.txt"
+            )
+            if not dev_log_default and os.path.isfile(dev_log_file):
+                with open(dev_log_file, encoding="utf-8-sig") as f:
+                    dev_log_default = f.read().strip()
+            dev_log_path = ""
+            if dev_log_default:
+                dev_log_path = st.text_input(
+                    "Dev: load event log from local path (used when no file is uploaded)",
+                    value=dev_log_default,
+                    key="pmax_dev_log_path",
+                )
             st.toggle(
                 "Enable causal analysis",
                 key="pmax_causal_enabled",
@@ -482,13 +776,36 @@ def run_page():
                     "report answers the question. This does not fact-check the report."
                 ),
             )
+            st.toggle(
+                "Enable evidence checking",
+                key="pmax_evidence_check_enabled",
+                help="Check the Analyst response against its artifacts and context using EvidenceChecker.",
+            )
             submission_button = st.form_submit_button(label="Start Analysis")
             if submission_button:
+                # The toggles are not rendered once setup is complete, so Streamlit
+                # drops their widget state on the next run and they fall back to
+                # True. Keep the values chosen at submit time in a separate key.
+                st.session_state["pmax_selected_options"] = {
+                    "causal": st.session_state.get("pmax_causal_enabled", True),
+                    "response_validation": st.session_state.get(
+                        "pmax_response_validation_enabled", True
+                    ),
+                    "evidence_check": st.session_state.get(
+                        "pmax_evidence_check_enabled", True
+                    ),
+                }
                 if "llm_credentials" not in st.session_state:
                     st.error(
                         body="Please complete the setup on the main page!", icon="⚠️"
                     )
                     return
+                if uploaded_log is None and dev_log_path.strip():
+                    try:
+                        uploaded_log = LocalEventLogFile(dev_log_path.strip())
+                    except Exception as e:
+                        st.error(body=f"Could not read local event log: {e}", icon="⚠️")
+                        return
                 if uploaded_log is None:
                     st.error(body="No file is selected!", icon="⚠️")
                     return
