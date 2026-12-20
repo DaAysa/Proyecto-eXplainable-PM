@@ -118,6 +118,10 @@ def sidebar_info():
                     del st.session_state["pmax_response_validation_enabled"]
                 if "pmax_evidence_check_enabled" in st.session_state:
                     del st.session_state["pmax_evidence_check_enabled"]
+                if "pmax_manual_analyst_checkpoint_enabled" in st.session_state:
+                    del st.session_state["pmax_manual_analyst_checkpoint_enabled"]
+                if "pmax_pending_analyst_checkpoint" in st.session_state:
+                    del st.session_state["pmax_pending_analyst_checkpoint"]
                 if "pmax_selected_options" in st.session_state:
                     del st.session_state["pmax_selected_options"]
                 st.session_state["resettable"] = False

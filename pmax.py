@@ -1,6 +1,8 @@
 import html
 import os
+from contextlib import ExitStack
 from io import BytesIO
+from threading import Event
 from typing import Dict, List, Union
 
 import markdown
@@ -22,6 +24,7 @@ if os.path.exists(_reload_flag):
         _sys._pmax_reload_stamp = _stamp
 
 from promoai.agents.agents import init_state
+from promoai.agents.contracts import StructuredReport
 from promoai.agents.workflow import PMaxWorkflow
 from promoai.general_utils.artifact_store import (
     append_manifest_entry,
@@ -70,12 +73,12 @@ class LocalEventLogFile:
         return self._bytes
 
 
-def _selected_option(name: str, widget_key: str) -> bool:
+def _selected_option(name: str, widget_key: str, default: bool = True) -> bool:
     """Value chosen in the setup form (kept after the form disappears)."""
     selected = st.session_state.get("pmax_selected_options") or {}
     if name in selected:
         return bool(selected[name])
-    return bool(st.session_state.get(widget_key, True))
+    return bool(st.session_state.get(widget_key, default))
 
 
 def persist_uploaded_event_log(uploaded_file) -> tuple[str, str, pd.DataFrame]:
@@ -351,6 +354,24 @@ def _format_evidence_location(location: dict) -> str:
     return "Evidence: " + ", ".join(details)
 
 
+def _display_artifact(path: str) -> None:
+    if not os.path.exists(path):
+        st.error(f"File missing: {path}")
+        return
+
+    if path.lower().endswith((".png", ".jpg", ".jpeg", ".svg")):
+        st.image(path, width="stretch")
+    elif path.lower().endswith((".csv", ".parquet")):
+        df = pd.read_csv(path) if path.lower().endswith(".csv") else pd.read_parquet(path)
+        if len(df) > 30:
+            st.markdown(
+                "<p><i>(Showing first 30 rows of data)</i></p>",
+                unsafe_allow_html=True,
+            )
+            df = df.head(30)
+        st.dataframe(df, width="stretch")
+
+
 def display_chat_message(role: str, content: Union[str, List[Dict[str, str]]]):
     """Renders either a simple string or structured chat blocks."""
     with st.chat_message(role):
@@ -371,30 +392,7 @@ def display_chat_message(role: str, content: Union[str, List[Dict[str, str]]]):
 
                 elif b_type == "artifact":
                     st.markdown("**Artifact:**")
-                    if not os.path.exists(b_val):
-                        st.error(f"File missing: {b_val}")
-                        continue
-
-                    if b_val.lower().endswith((".png", ".jpg", ".jpeg", ".svg")):
-                        st.image(b_val, width="stretch")
-                    elif b_val.lower().endswith(".csv"):
-                        df = pd.read_csv(b_val)
-                        if len(df) > 30:
-                            st.markdown(
-                                "<p><i>(Showing first 30 rows of data)</i></p>",
-                                unsafe_allow_html=True,
-                            )
-                            df = df.head(30)
-                        st.dataframe(df, use_container_width=True)
-                    elif b_val.lower().endswith(".parquet"):
-                        df = pd.read_parquet(b_val)
-                        if len(df) > 30:
-                            st.markdown(
-                                "<p><i>(Showing first 30 rows of data)</i></p>",
-                                unsafe_allow_html=True,
-                            )
-                            df = df.head(30)
-                        st.dataframe(df, use_container_width=True)
+                    _display_artifact(b_val)
 
                 elif b_type == "verification":
                     verification = b_val or {}
@@ -460,6 +458,44 @@ def display_chat_message(role: str, content: Union[str, List[Dict[str, str]]]):
             st.markdown(content)
 
 
+def _edit_analyst_report(
+    report: StructuredReport | str, request_index: int
+) -> StructuredReport | str | None:
+    """Collect text edits while retaining the shape of the in-memory report."""
+    blocks = (
+        report if isinstance(report, list) else [{"type": "text", "content": report}]
+    )
+    edits = {}
+    with st.form("pmax_analyst_checkpoint_form", enter_to_submit=False):
+        st.markdown("#### Analyst response")
+        for index, block in enumerate(blocks):
+            if block.get("type") == "text":
+                edits[index] = st.text_area(
+                    f"Text block {index + 1}",
+                    value=block["content"],
+                    key=f"pmax_analyst_text_{request_index}_{index}",
+                )
+            elif block.get("type") == "artifact":
+                st.markdown("**Artifact (read-only)**")
+                _display_artifact(block["content"])
+        submitted = st.form_submit_button("Continuar con las verificaciones")
+
+    if not submitted:
+        return None
+    for index, text in edits.items():
+        if not isinstance(text, str) or (
+            not text.strip() and text != blocks[index]["content"]
+        ):
+            st.error(f"Text block {index + 1} cannot be blank.")
+            return None
+    if isinstance(report, str):
+        return edits[0]
+    return [
+        {**block, "content": edits[index]} if index in edits else block
+        for index, block in enumerate(blocks)
+    ]
+
+
 def chat(llm_credentials: LLMConnection):
     # Dev/test only: a reset that is available even after an interrupted or
     # failed request (the regular Reset only appears after a completed one).
@@ -471,7 +507,8 @@ def chat(llm_credentials: LLMConnection):
             "uploaded_log", "uploaded_log_path", "agent_state", "artifact_session_dir",
             "messages", "pdf_bytes", "pdf_signature", "pmax_causal_enabled",
             "pmax_response_validation_enabled", "pmax_evidence_check_enabled",
-            "pmax_selected_options",
+            "pmax_selected_options", "pmax_manual_analyst_checkpoint_enabled",
+            "pmax_pending_analyst_checkpoint",
         ):
             if key in st.session_state:
                 del st.session_state[key]
@@ -484,16 +521,37 @@ def chat(llm_credentials: LLMConnection):
     if "pdf_signature" not in st.session_state:
         st.session_state["pdf_signature"] = 0
 
-    for message in st.session_state.messages:
+    checkpoint = st.session_state.get("pmax_pending_analyst_checkpoint")
+    if checkpoint is not None and (finished := checkpoint.get("finished")) is not None:
+        if not finished.is_set():
+            with st.spinner("Checking the response..."):
+                finished.wait()
+        if checkpoint.get("completed"):
+            st.session_state.pop("pmax_pending_analyst_checkpoint", None)
+            st.session_state["resettable"] = len(st.session_state.messages)
+            checkpoint = None
+        else:
+            checkpoint.pop("finished", None)
+
+    messages = st.session_state.messages
+    for message in messages:
         display_chat_message(message["role"], message["content"])
 
-    if prompt := st.chat_input("Enter your message here..."):
+    if checkpoint is not None:
+        agent_state = st.session_state.agent_state
+        edited_report = _edit_analyst_report(
+            agent_state["final_report"], len(agent_state["user_request"])
+        )
+        if edited_report is None:
+            return
+        code_block = checkpoint["code_block"]
+    elif prompt := st.chat_input("Enter your message here..."):
         artifact_session_dir = get_active_artifact_session_dir()
         if artifact_session_dir:
             prompt_path = write_text_artifact(
                 artifact_session_dir,
                 "requests",
-                f"user_request_{len(st.session_state.messages)}",
+                f"user_request_{len(messages)}",
                 prompt,
                 suffix=".md",
                 prefix="request",
@@ -506,10 +564,7 @@ def chat(llm_credentials: LLMConnection):
                 artifact_type="user_request",
             )
         display_chat_message("user", prompt)
-        resettable = "messages" in st.session_state and len(
-            st.session_state["messages"]
-        )
-        st.session_state.messages.append({"role": "user", "content": prompt})
+        messages.append({"role": "user", "content": prompt})
 
         # Add user message to chat history
         if "agent_state" not in st.session_state:
@@ -528,51 +583,63 @@ def chat(llm_credentials: LLMConnection):
                     "evidence_check", "pmax_evidence_check_enabled"
                 ),
             )
+        elif hasattr(st.session_state.agent_state, "add_request"):
+            st.session_state.agent_state.add_request(prompt)
         else:
-            # Add the user request to the agent state
-            if hasattr(st.session_state.agent_state, "add_request"):
-                st.session_state.agent_state.add_request(prompt)
-            else:
-                st.session_state.agent_state["user_request"].append(prompt)
+            st.session_state.agent_state["user_request"].append(prompt)
+        agent_state = st.session_state.agent_state
+        agent_state["response_verification"] = None
+        agent_state["evidence_check"] = None
+    else:
+        return
+
+    if checkpoint is None:
         assistant_placeholder = st.empty()
-        st.session_state.agent_state["response_verification"] = None
-        st.session_state.agent_state["evidence_check"] = None
-        workflow = PMaxWorkflow(llm_credentials)
+    workflow = PMaxWorkflow(llm_credentials)
+    status_label = (
+        "Checking the response..." if checkpoint is not None else "Processing your request..."
+    )
+    with st.status(status_label, expanded=True) as progress, ExitStack() as on_exit:
+        # On resume, publish the final message before the next Streamlit render
+        # can interrupt execution for a rerun.
+        verification_progress = []
+        write_progress = (
+            verification_progress.append if checkpoint is not None else progress.write
+        )
 
-        with st.status("Processing your request...", expanded=True) as progress:
-            def show_llm_progress(event: dict) -> None:
-                agent = event.get("agent", "Agent")
-                attempt = event.get("attempt")
-                if event["event"] == "request_started":
-                    progress.write(
-                        f"📡 **{agent} → LLM:** request {attempt}/{event['total_attempts']} "
-                        f"to `{event['provider']}` / `{event['model']}`."
-                    )
-                elif event["event"] == "response_received":
-                    progress.write(f"📥 **LLM → {agent}:** response received for request {attempt}.")
-                elif event["event"] == "attempt_retry":
-                    progress.write(
-                        f"🔁 **{agent}:** request {attempt} could not be used; asking the LLM to correct it."
-                    )
-                elif event["event"] == "request_retry":
-                    progress.write(
-                        f"⏳ **{agent} → LLM:** temporary service error; retrying the same "
-                        f"request in {event['wait_seconds']:.1f}s "
-                        f"(service attempt {attempt}/{event['total_attempts']})."
-                    )
-                elif event["event"] == "attempt_completed":
-                    progress.write(f"✅ **{agent}:** request {attempt} completed successfully.")
-                elif event["event"] == "request_failed":
-                    progress.write(f"❌ **{agent} → LLM:** request {attempt} failed before a response was received.")
+        def show_llm_progress(event: dict) -> None:
+            agent = event.get("agent", "Agent")
+            attempt = event.get("attempt")
+            if event["event"] == "request_started":
+                write_progress(
+                    f"📡 **{agent} → LLM:** request {attempt}/{event['total_attempts']} "
+                    f"to `{event['provider']}` / `{event['model']}`."
+                )
+            elif event["event"] == "response_received":
+                write_progress(f"📥 **LLM → {agent}:** response received for request {attempt}.")
+            elif event["event"] == "attempt_retry":
+                write_progress(
+                    f"🔁 **{agent}:** request {attempt} could not be used; asking the LLM to correct it."
+                )
+            elif event["event"] == "request_retry":
+                write_progress(
+                    f"⏳ **{agent} → LLM:** temporary service error; retrying the same "
+                    f"request in {event['wait_seconds']:.1f}s "
+                    f"(service attempt {attempt}/{event['total_attempts']})."
+                )
+            elif event["event"] == "attempt_completed":
+                write_progress(f"✅ **{agent}:** request {attempt} completed successfully.")
+            elif event["event"] == "request_failed":
+                write_progress(f"❌ **{agent} → LLM:** request {attempt} failed before a response was received.")
 
+        if checkpoint is None:
             progress.write("⏳ **Engineer:** preparing the event log and your request.")
             progress.write("🤖 **Engineer:** asking the model to generate preprocessing code.")
             try:
                 engineer_result = workflow.run_engineer(
-                    st.session_state.agent_state,
+                    agent_state,
                     progress_callback=show_llm_progress,
                 )
-                code = engineer_result.generated_code
             except Exception as e:
                 progress.update(label="Engineer could not complete the request", state="error")
                 st.error(f"Error during calling the Engineer: {e}")
@@ -580,28 +647,24 @@ def chat(llm_credentials: LLMConnection):
 
             progress.write("✅ **Engineer:** generated and executed the preprocessing code.")
 
-            assistant_content = [
-                {
-                    "type": "code",
-                    "content": code,
-                    "language": "python",
-                    "label": "Generated code",
-                    "expanded": False,
-                },
-                {
-                    "type": "text",
-                    "content": "_Generating report..._",
-                },
-            ]
-
+            code_block = {
+                "type": "code",
+                "content": engineer_result.generated_code,
+                "language": "python",
+                "label": "Generated code",
+                "expanded": False,
+            }
             with assistant_placeholder.container():
-                display_chat_message("assistant", assistant_content)
+                display_chat_message(
+                    "assistant",
+                    [code_block, {"type": "text", "content": "_Generating report..._"}],
+                )
 
             progress.write("📊 **Analyst:** reviewing the processed event log and preparing the report.")
             progress.write("🤖 **Analyst:** asking the model to generate the analysis.")
             try:
                 workflow.run_analyst(
-                    st.session_state.agent_state,
+                    agent_state,
                     progress_callback=show_llm_progress,
                 )
             except Exception as e:
@@ -610,67 +673,57 @@ def chat(llm_credentials: LLMConnection):
                 return
 
             progress.write("✅ **Analyst:** report generated.")
-            if st.session_state.agent_state.get(
-                "response_validation_enabled", False
+            if _selected_option(
+                "manual_analyst_checkpoint",
+                "pmax_manual_analyst_checkpoint_enabled",
+                default=False,
             ):
-                progress.write(
-                    "🔎 **Verifier:** checking whether the report answers your request."
+                st.session_state["pmax_pending_analyst_checkpoint"] = {
+                    "code_block": code_block
+                }
+                st.rerun()
+        else:
+            # Concurrent reruns may see the same submit event. Only its owner
+            # runs the checks, and a subsequent run can wait for the final message.
+            finished = Event()
+            if checkpoint.setdefault("finished", finished) is not finished:
+                st.rerun()
+            on_exit.callback(finished.set)
+            agent_state["final_report"] = edited_report
+
+        if agent_state.get("response_validation_enabled", False):
+            write_progress(
+                "🔎 **Verifier:** checking whether the report answers your request."
+            )
+            try:
+                workflow.run_verifier(agent_state, progress_callback=show_llm_progress)
+                write_progress("✅ **Verifier:** response verification completed.")
+            except Exception as e:
+                agent_state["response_verification"] = {
+                    "unavailable": True,
+                    "explanation": str(e),
+                }
+                write_progress(
+                    "⚠️ **Verifier:** verification was unavailable; the analyst report was preserved."
                 )
-                try:
-                    workflow.run_verifier(
-                        st.session_state.agent_state,
-                        progress_callback=show_llm_progress,
-                    )
-                    progress.write("✅ **Verifier:** response verification completed.")
-                except Exception as e:
-                    st.session_state.agent_state["response_verification"] = {
-                        "unavailable": True,
-                        "explanation": str(e),
-                    }
-                    progress.write(
-                        "⚠️ **Verifier:** verification was unavailable; the analyst report was preserved."
-                    )
-            if st.session_state.agent_state.get("evidence_check_enabled", False):
-                progress.write("**EvidenceChecker** checking the evidence supporting the response.")
-                try:
-                    workflow.run_evidence_checker(
-                        st.session_state.agent_state,
-                        progress_callback=show_llm_progress,
-                    )
-                    progress.write("**EvidenceChecker** review completed.")
-                except Exception as e:
-                    progress.write(f"**EvidenceChecker** unavailable. {e}")
+        if agent_state.get("evidence_check_enabled", False):
+            write_progress("**EvidenceChecker** checking the evidence supporting the response.")
+            try:
+                workflow.run_evidence_checker(agent_state, progress_callback=show_llm_progress)
+                write_progress("**EvidenceChecker** review completed.")
+            except Exception as e:
+                write_progress(f"**EvidenceChecker** unavailable. {e}")
+
+        if checkpoint is None:
             progress.update(label="Request completed", state="complete", expanded=True)
 
-        report = st.session_state.agent_state["final_report"]
+        report = agent_state["final_report"]
+        report_blocks = (
+            report if isinstance(report, list) else [{"type": "text", "content": report}]
+        )
+        assistant_content = [code_block, *report_blocks]
 
-        if isinstance(report, list):
-            assistant_content = [
-                {
-                    "type": "code",
-                    "content": code,
-                    "language": "python",
-                    "label": "Generated code",
-                    "expanded": False,
-                },
-                *report,
-            ]
-        else:
-            assistant_content = [
-                {
-                    "type": "code",
-                    "content": code,
-                    "language": "python",
-                    "label": "Generated code",
-                    "expanded": False,
-                },
-                {
-                    "type": "text",
-                    "content": report,
-                },
-            ]
-
-        verification = st.session_state.agent_state.get("response_verification")
+        verification = agent_state.get("response_verification")
         if verification and not verification.get("unavailable", False):
             assistant_content.append(
                 {
@@ -679,32 +732,35 @@ def chat(llm_credentials: LLMConnection):
                 }
             )
 
-        # Replace the same live bubble with the final content
-        evidence_check = st.session_state.agent_state.get("evidence_check")
+        evidence_check = agent_state.get("evidence_check")
         if evidence_check:
             assistant_content.append({"type": "evidence_check", "content": evidence_check})
 
-        with assistant_placeholder.container():
-            display_chat_message("assistant", assistant_content)
+        if checkpoint is None:
+            with assistant_placeholder.container():
+                display_chat_message("assistant", assistant_content)
 
-        # Persist only the final assistant message
-        st.session_state.messages.append(
-            {"role": "assistant", "content": assistant_content}
-        )
-        # Dev/test only: save PMAx's own PDF export of the chat into the session.
-        if _dev_mode_enabled():
-            try:
-                pdf_bytes = export_messages_to_pdf(st.session_state.messages)
-                if pdf_bytes:
-                    persist_pdf_report(pdf_bytes)
-            except Exception as e:
-                print(f"[pmax dev] PDF export failed: {e}")
-        resettable = "messages" in st.session_state and len(
-            st.session_state["messages"]
-        )
-        if st.session_state["resettable"] != resettable:
-            st.session_state["resettable"] = resettable
-            st.rerun()
+        messages.append({"role": "assistant", "content": assistant_content})
+        if checkpoint is not None:
+            checkpoint["completed"] = True
+            for message in verification_progress:
+                progress.write(message)
+            progress.update(label="Request completed", state="complete", expanded=True)
+
+    # Dev/test only: save PMAx's own PDF export of the chat into the session.
+    if _dev_mode_enabled():
+        try:
+            pdf_bytes = export_messages_to_pdf(messages)
+            if pdf_bytes:
+                persist_pdf_report(pdf_bytes)
+        except Exception as e:
+            print(f"[pmax dev] PDF export failed: {e}")
+    resettable = len(messages)
+    if checkpoint is not None:
+        st.session_state.pop("pmax_pending_analyst_checkpoint", None)
+    if checkpoint is not None or st.session_state["resettable"] != resettable:
+        st.session_state["resettable"] = resettable
+        st.rerun()
 
 
 def run_page():
@@ -781,11 +837,18 @@ def run_page():
                 key="pmax_evidence_check_enabled",
                 help="Check the Analyst response against its artifacts and context using EvidenceChecker.",
             )
+            st.toggle(
+                "Enable manual Analyst response checkpoint",
+                value=False,
+                key="pmax_manual_analyst_checkpoint_enabled",
+                help=(
+                    "Pause after the Analyst on every request so you can edit "
+                    "the response before verification."
+                ),
+            )
             submission_button = st.form_submit_button(label="Start Analysis")
             if submission_button:
-                # The toggles are not rendered once setup is complete, so Streamlit
-                # drops their widget state on the next run and they fall back to
-                # True. Keep the values chosen at submit time in a separate key.
+                # Keep the selected values after Streamlit removes the setup widgets.
                 st.session_state["pmax_selected_options"] = {
                     "causal": st.session_state.get("pmax_causal_enabled", True),
                     "response_validation": st.session_state.get(
@@ -793,6 +856,9 @@ def run_page():
                     ),
                     "evidence_check": st.session_state.get(
                         "pmax_evidence_check_enabled", True
+                    ),
+                    "manual_analyst_checkpoint": st.session_state.get(
+                        "pmax_manual_analyst_checkpoint_enabled", False
                     ),
                 }
                 if "llm_credentials" not in st.session_state:
